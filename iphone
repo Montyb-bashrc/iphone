@@ -1,0 +1,714 @@
+#!/usr/bin/env bash
+# iphone – All-in-one-Werkzeug fürs iPhone unter Linux (libimobiledevice).
+#
+# Aufruf:  iphone [BEFEHL] [OPTIONEN]      (ohne Befehl: Menü)
+#
+# Befehle:
+#   info              Modell, iOS-Version, Akku, Speicher
+#   apps              Apps auswählen und löschen (Ausmisten)
+#   apps-liste        Liste aller Apps als Textdatei sichern (fürs neue iPhone)
+#   backup            Komplett-Backup (idevicebackup2)
+#   verschluesseln    Backup-Verschlüsselung ein-/ausschalten
+#   fotos             Neue Fotos/Videos kopieren (nach Aufnahme-Jahr/-Monat)
+#   fotos-sortieren   Schon kopierte Fotos nach Aufnahmedatum neu einsortieren
+#   alles             backup + fotos + apps-liste nacheinander
+#   ziel              Wohin: NAS, lokal auf diesem Rechner oder beides
+#   konfig            Konfigurationsdatei im Editor öffnen
+#
+# Optionen:
+#   -n, --dry-run     nur anzeigen, was passieren würde (apps, fotos, fotos-sortieren)
+#   -h, --help        diese Hilfe
+#
+# Voraussetzungen (Debian):
+#   sudo apt install libimobiledevice-utils ideviceinstaller usbmuxd ifuse rsync fzf libimage-exiftool-perl
+#   (exiftool liest das Aufnahmedatum; ohne wird nach Dateidatum sortiert)
+#
+# Ziele (Einstellung ZIELE, Befehl „iphone ziel“):
+#   nas          NAS_ZIEL, z. B. /mnt/nas/iPhone (Datengrab, unverschlüsselt)
+#   lokal        LOKAL_ZIEL, z. B. ~/Dokumente/iPhone (liegt auf der LUKS-Platte)
+#   nas lokal    beides; Backups werden dann zweimal erstellt
+#
+# Auf jedem Ziel:
+#   <Ziel>/Backup/<UDID>/
+#   <Ziel>/Fotos/<Gerät>/JJJJ/JJJJ-MM/
+#   <Ziel>/Apps/<Gerät>/apps-DATUM.txt
+#   <Gerät> = Ordnername aus ORDNER[...] in der Konfig, sonst der iPhone-Name
+#
+# Dateien:
+#   Konfiguration  ~/.config/iphone-tool/config
+#   Protokolle     ~/.local/state/iphone-tool/
+
+set -euo pipefail
+
+# --- Pfade (XDG, nichts direkt in ~) ------------------------------------------
+KONFDIR="${XDG_CONFIG_HOME:-$HOME/.config}/iphone-tool"
+KONF="$KONFDIR/config"
+STATEDIR="${XDG_STATE_HOME:-$HOME/.local/state}/iphone-tool"
+RUNDIR="${XDG_RUNTIME_DIR:-/tmp}"
+MNT="$RUNDIR/iphone-tool-mnt"
+
+# --- Standardwerte (in der Konfig überschreibbar) -----------------------------
+NAS_ZIEL=""
+ZIELE="nas"                       # nas · lokal · nas lokal
+LOKAL_ZIEL="$HOME/Dokumente/iPhone"
+SCHUTZ='2FAS|Bitwarden|Authenticator|Bank|Sparkasse|Volksbank|pushTAN|SecureGo|PayPal|AusweisApp'
+FOTO_AAE=0          # 1 = auch .AAE-Bearbeitungsdateien kopieren
+MIN_FREI_GB=20      # Backup bricht ab, wenn auf dem NAS weniger frei ist
+declare -A ORDNER=()  # UDID → Ordnername auf dem NAS (Konfig)
+
+DRYRUN=0
+UDID=""
+
+# --- Hilfsfunktionen ----------------------------------------------------------
+fehler()  { echo "Fehler: $*" >&2; exit 1; }
+hinweis() { echo "→ $*"; }
+hilfe()   { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
+
+konfig_anlegen() {
+  [[ -f "$KONF" ]] && return
+  mkdir -p "$KONFDIR"
+  cat > "$KONF" <<'EOF'
+# Konfiguration für das iphone-Skript
+
+# Zielordner auf dem NAS (muss eingehängt sein), z. B. per NFS:
+#   NAS_ZIEL="/mnt/nas/iPhone"
+NAS_ZIEL=""
+
+# Wohin Fotos, Backups und App-Listen gehen: nas · lokal · "nas lokal"
+# (ändern mit: iphone ziel)
+ZIELE="nas"
+
+# Lokaler Ordner auf diesem Rechner (liegt auf der verschlüsselten Platte)
+LOKAL_ZIEL="$HOME/Dokumente/iPhone"
+
+# Apps, deren Name hierauf passt, werden beim Ausmisten nie angeboten:
+SCHUTZ='2FAS|Bitwarden|Authenticator|Bank|Sparkasse|Volksbank|pushTAN|SecureGo|PayPal|AusweisApp'
+
+# 1 = auch .AAE-Dateien (Apple-Bearbeitungsinfos) mitkopieren
+FOTO_AAE=0
+
+# Mindestens so viel GB müssen vor einem Backup auf dem NAS frei sein
+MIN_FREI_GB=20
+
+# Ordnername pro iPhone (für Fotos/ und Apps/). Die UDID zeigt: iphone info
+# Ohne Eintrag wird der iPhone-Name genommen (z. B. "Saschas-iPhone").
+# Tipp: dem neuen iPhone dieselbe UDID-Zeile mit demselben Namen geben,
+# dann laufen die Fotos im selben Ordner weiter.
+#ORDNER[00008110-000A1B2C3D4E5F6G]="Sascha"
+#ORDNER[00008030-0011223344556677]="Miri"
+EOF
+  hinweis "Konfiguration angelegt: $KONF"
+}
+
+konfig_laden() {
+  konfig_anlegen
+  # shellcheck source=/dev/null
+  source "$KONF"
+}
+
+braucht() {
+  local fehlt=()
+  for cmd in "$@"; do command -v "$cmd" >/dev/null || fehlt+=("$cmd"); done
+  (( ${#fehlt[@]} == 0 )) && return
+  fehler "Es fehlt: ${fehlt[*]}
+  Installieren mit:
+  sudo apt install libimobiledevice-utils ideviceinstaller usbmuxd ifuse rsync fzf libimage-exiftool-perl"
+}
+
+# Genau ein iPhone, gekoppelt und vertraut
+verbinden() {
+  [[ -n "$UDID" ]] && return
+  braucht idevice_id idevicepair ideviceinfo
+  local ids
+  ids=$(idevice_id -l 2>/dev/null | sort -u)
+  [[ -n "$ids" ]] || fehler "Kein iPhone gefunden. Kabel dran? iPhone entsperrt?"
+  (( $(wc -l <<< "$ids") == 1 )) || fehler "Mehrere iPhones angeschlossen – bitte nur eins."
+  UDID="$ids"
+
+  if ! idevicepair -u "$UDID" validate >/dev/null 2>&1; then
+    hinweis "iPhone nicht gekoppelt – bitte auf dem iPhone 'Vertrauen' tippen und Code eingeben …"
+    idevicepair -u "$UDID" pair >/dev/null 2>&1 || true
+    sleep 4
+    idevicepair -u "$UDID" validate >/dev/null 2>&1 || fehler "Kopplung fehlgeschlagen.
+  iPhone entsperrt? 'Vertrauen' bestätigt? Dann nochmal starten."
+  fi
+}
+
+info_wert() { ideviceinfo -u "$UDID" "$@" 2>/dev/null || true; }
+
+geraetename() { info_wert -k DeviceName; }
+
+# Ordnername für dieses iPhone: aus der Konfig, sonst bereinigter iPhone-Name
+geraeteordner() {
+  local name="${ORDNER[$UDID]:-}"
+  [[ -n "$name" ]] || name=$(geraetename)
+  name=$(printf '%s' "$name" | tr -s ' /\\:*?"<>|' '-' | sed 's/^[.-]*//; s/-*$//')
+  printf '%s' "${name:-$UDID}"
+}
+
+nas_pruefen() {
+  [[ -n "$NAS_ZIEL" ]] || fehler "NAS_ZIEL ist nicht gesetzt. Öffnen mit:  $0 konfig"
+  [[ -d "$NAS_ZIEL" ]] || fehler "NAS-Ordner $NAS_ZIEL nicht gefunden – ist das NAS eingehängt?"
+  [[ -w "$NAS_ZIEL" ]] || fehler "Keine Schreibrechte auf $NAS_ZIEL."
+}
+
+# Fülle ZIELBASEN mit den Ordnern aus ZIELE (kein Subshell, damit fehler wirkt)
+zielbasen_laden() {
+  local z
+  ZIELBASEN=()
+  for z in ${ZIELE:-nas}; do
+    case "$z" in
+      nas)   nas_pruefen; ZIELBASEN+=("$NAS_ZIEL") ;;
+      lokal) mkdir -p "$LOKAL_ZIEL" || fehler "Lokaler Ordner $LOKAL_ZIEL ist nicht anlegbar."
+             ZIELBASEN+=("$LOKAL_ZIEL") ;;
+      *)     fehler "Unbekanntes Ziel in ZIELE: $z (erlaubt: nas, lokal)" ;;
+    esac
+  done
+}
+
+frei_gb() { df -P -BG "$1" | awk 'NR==2 { sub(/G$/, "", $4); print $4 }'; }
+
+bytes_gb() { awk -v b="${1:-0}" 'BEGIN { printf "%.1f", b/1000000000 }'; }
+
+# Nur ein Lauf gleichzeitig
+sperren() {
+  command -v flock >/dev/null || return 0
+  exec 9>"$RUNDIR/iphone-tool.lock"
+  flock -n 9 || fehler "Das Skript läuft schon in einem anderen Fenster."
+}
+
+# --- info ---------------------------------------------------------------------
+cmd_info() {
+  verbinden
+  local name typ ios akku laedt gesamt frei verschl
+  name=$(geraetename)
+  typ=$(info_wert -k ProductType)
+  ios=$(info_wert -k ProductVersion)
+  akku=$(info_wert -q com.apple.mobile.battery -k BatteryCurrentCapacity)
+  laedt=$(info_wert -q com.apple.mobile.battery -k BatteryIsCharging)
+  gesamt=$(info_wert -q com.apple.disk_usage -k TotalDataCapacity)
+  frei=$(info_wert -q com.apple.disk_usage -k TotalDataAvailable)
+  verschl=$(info_wert -q com.apple.mobile.backup -k WillEncrypt)
+
+  echo "Name:          $name"
+  echo "Modell:        $typ"
+  echo "iOS:           $ios"
+  echo "Akku:          ${akku:-?} %$([[ "$laedt" == "true" ]] && echo " (lädt)")"
+  if [[ -n "$gesamt" && -n "$frei" ]]; then
+    echo "Speicher:      $(bytes_gb "$frei") GB frei von $(bytes_gb "$gesamt") GB"
+  fi
+  echo "Backup:        $([[ "$verschl" == "true" ]] && echo "verschlüsselt ✓" || echo "NICHT verschlüsselt")"
+  echo "UDID:          $UDID"
+  echo "NAS-Ordner:    $(geraeteordner)$([[ -n "${ORDNER[$UDID]:-}" ]] || echo "  (Name des iPhones – festlegen mit: iphone konfig)")"
+}
+
+# --- Apps: gemeinsame Teile ---------------------------------------------------
+apps_vorbereiten() {
+  verbinden
+  braucht ideviceinstaller
+  if ideviceinstaller --help 2>&1 | grep -qE '^[[:space:]]+uninstall[[:space:]]'; then
+    liste()    { ideviceinstaller -u "$UDID" list --user; }
+    entferne() { ideviceinstaller -u "$UDID" uninstall "$1"; }
+  else
+    liste()    { ideviceinstaller -u "$UDID" -l -o list_user; }
+    entferne() { ideviceinstaller -u "$UDID" -U "$1"; }
+  fi
+}
+
+# Ausgabe: "Name<TAB>bundle.id", sortiert
+apps_holen() {
+  local roh
+  roh=$(liste 2>/dev/null) || fehler "App-Liste konnte nicht gelesen werden."
+  printf '%s\n' "$roh" \
+    | grep -v -e '^CFBundleIdentifier' -e '^Total' -e '^[[:space:]]*$' \
+    | awk -F', ' '{
+        id=$1
+        name=$NF; gsub(/^"|"$/, "", name)
+        if (name == "" || name == id) name=id
+        printf "%s\t%s\n", name, id
+      }' \
+    | sort -f
+}
+
+# Auswahl per fzf (oder Editor). $1 = Liste "Name<TAB>id", $2 = 1: alles vorausgewählt
+# Ausgabe: gewählte Zeilen. Rückgabe 1 = abgebrochen (ESC)
+auswaehlen() {
+  local liste="$1" voll="$2" kopf rc=0 tmp
+  if command -v fzf >/dev/null; then
+    local -a opts=(--multi --delimiter='\t' --with-nth=1 --height=80% --reverse)
+    if (( voll )); then
+      kopf='Alle markiert · TAB = abwählen, was BLEIBEN soll · ENTER = fertig · ESC = zurück'
+      printf '%s\n' "$liste" | fzf "${opts[@]}" --prompt='Behalten? > ' --header="$kopf" \
+          --bind 'load:select-all' || rc=$?
+      if (( rc == 2 )); then   # altes fzf ohne load-Ereignis
+        rc=0
+        printf '%s\n' "$liste" | fzf "${opts[@]}" --prompt='Löschen > ' \
+            --header='TAB = markieren, was GELÖSCHT wird · ENTER = fertig · ESC = zurück' || rc=$?
+      fi
+    else
+      printf '%s\n' "$liste" | fzf "${opts[@]}" --prompt='Löschen > ' \
+          --header='TAB = markieren · ENTER = fertig · ESC = abbrechen' || rc=$?
+    fi
+    (( rc == 0 || rc == 1 ))   # 1 = nichts passte; ESC/Strg+C = 130
+    return
+  fi
+  # Ohne fzf: Liste im Editor, was stehen bleibt, wird gelöscht
+  tmp=$(mktemp --suffix=.txt)
+  {
+    echo "# Alle Zeilen LÖSCHEN, deren App du BEHALTEN willst."
+    echo "# Was übrig bleibt, wird vom iPhone entfernt. Speichern + schließen."
+    printf '%s\n' "$liste"
+  } > "$tmp"
+  "${EDITOR:-nano}" "$tmp" </dev/tty >/dev/tty
+  grep -v -e '^#' -e '^[[:space:]]*$' "$tmp" || true
+  rm -f "$tmp"
+}
+
+# --- apps (ausmisten) ---------------------------------------------------------
+cmd_apps() {
+  apps_vorbereiten
+  echo "Lese installierte Apps …"
+  local apps geschuetzt auswahl gewaehlt anz
+  apps=$(apps_holen)
+  [[ -n "$apps" ]] || fehler "Keine Apps gefunden."
+
+  geschuetzt=$(printf '%s\n' "$apps" | grep -iE "$SCHUTZ" || true)
+  auswahl=$(printf '%s\n' "$apps" | grep -viE "$SCHUTZ" || true)
+
+  echo "$(wc -l <<< "$apps") Apps gefunden."
+  if [[ -n "$geschuetzt" ]]; then
+    echo "Geschützt (werden nicht angeboten):"
+    printf '%s\n' "$geschuetzt" | cut -f1 | sed 's/^/  🔒 /'
+  fi
+  echo
+  [[ -n "$auswahl" ]] || { echo "Nichts zum Löschen übrig."; return; }
+
+  gewaehlt=$(auswaehlen "$auswahl" 0) || { echo "Abgebrochen."; return; }
+  [[ -n "$gewaehlt" ]] || { echo "Nichts ausgewählt."; return; }
+
+  # Rückfrage: falsche oder leere Eingabe fragt erneut, die Auswahl bleibt erhalten
+  local ok neu
+  while true; do
+    anz=$(wc -l <<< "$gewaehlt")
+    echo "Diese $anz App(s) werden gelöscht – inklusive ihrer Daten:"
+    printf '%s\n' "$gewaehlt" | cut -f1 | sed 's/^/  ✗ /'
+    echo
+    if (( DRYRUN )); then echo "(Probelauf – nichts gelöscht.)"; return; fi
+
+    echo "  ja  = jetzt löschen"
+    echo "  1   = Auswahl verkleinern (Apps wieder abwählen)"
+    echo "  2   = Auswahl neu treffen"
+    echo "  0   = abbrechen, nichts löschen"
+    read -rp "Eingabe: " ok || ok=0          # Strg+D = abbrechen
+    ok=$(tr '[:upper:]' '[:lower:]' <<< "${ok//[[:space:]]/}")
+    echo
+
+    case "$ok" in
+      ja)
+        break ;;
+      1)
+        if neu=$(auswaehlen "$gewaehlt" 1); then
+          if [[ -n "$neu" ]]; then gewaehlt="$neu"
+          else echo "Alles abgewählt – Auswahl bleibt wie vorher."; echo; fi
+        fi ;;
+      2)
+        if neu=$(auswaehlen "$auswahl" 0) && [[ -n "$neu" ]]; then
+          gewaehlt="$neu"
+        else
+          echo "Keine neue Auswahl – es bleibt die bisherige."; echo
+        fi ;;
+      0|n|nein|abbrechen|q)
+        echo "Abgebrochen – nichts gelöscht."; return ;;
+      *)
+        echo "Bitte 'ja', 1, 2 oder 0 eingeben."; echo ;;
+    esac
+  done
+
+  mkdir -p "$STATEDIR"
+  local log="$STATEDIR/apps-geloescht-$(date +%F_%H%M).txt" fehl=0 name id
+  while IFS=$'\t' read -r name id; do
+    printf '  %-40s ' "$name"
+    if entferne "$id" >/dev/null 2>&1; then
+      echo "✓"; printf '%s\t%s\n' "$name" "$id" >> "$log"
+    else
+      echo "FEHLER"; fehl=$((fehl + 1))
+    fi
+  done <<< "$gewaehlt"
+
+  echo
+  echo "Fertig. $((anz - fehl)) gelöscht, $fehl Fehler."
+  [[ -f "$log" ]] && echo "Protokoll: $log"
+  echo "Gelöschte Apps lassen sich im App Store unter 'Gekaufte Artikel' wieder laden."
+}
+
+# --- apps-liste --------------------------------------------------------------
+cmd_apps_liste() {
+  apps_vorbereiten
+  local apps base dir datei
+  apps=$(apps_holen)
+  [[ -n "$apps" ]] || fehler "Keine Apps gefunden."
+  zielbasen_laden
+  for base in "${ZIELBASEN[@]}"; do
+    dir="$base/Apps/$(geraeteordner)"
+    mkdir -p "$dir"
+    datei="$dir/apps-$(date +%F).txt"
+    {
+      echo "# Apps auf $(geraetename) – Stand $(date '+%d.%m.%Y %H:%M')"
+      printf '%s\n' "$apps"
+    } > "$datei"
+    echo "$(wc -l <<< "$apps") Apps gespeichert: $datei"
+  done
+}
+
+# --- verschluesseln -----------------------------------------------------------
+cmd_verschluesseln() {
+  verbinden
+  braucht idevicebackup2
+  local an
+  an=$(info_wert -q com.apple.mobile.backup -k WillEncrypt)
+  if [[ "$an" == "true" ]]; then
+    echo "Backups sind bereits verschlüsselt."
+    read -rp "Verschlüsselung AUSschalten? Tippe 'ja': " ok
+    [[ "$ok" == "ja" ]] || return 0
+    idevicebackup2 -u "$UDID" -i encryption off
+  else
+    echo "Verschlüsselte Backups enthalten zusätzlich Passwörter, WLAN-Zugänge und Health-Daten."
+    echo "WICHTIG: Ohne dieses Passwort ist das Backup später wertlos – in Bitwarden ablegen!"
+    idevicebackup2 -u "$UDID" -i encryption on
+  fi
+}
+
+# --- backup -------------------------------------------------------------------
+backup_nach() {
+  local ziel="$1" frei log
+  mkdir -p "$ziel"
+  frei=$(frei_gb "$ziel")
+  if (( frei < MIN_FREI_GB )); then
+    echo "Übersprungen: nur $frei GB frei in $ziel (Minimum $MIN_FREI_GB GB)." >&2
+    return 1
+  fi
+  mkdir -p "$STATEDIR"
+  log="$STATEDIR/backup-$(date +%F_%H%M%S).log"
+  hinweis "Backup von $(geraetename) nach $ziel/$UDID"
+  if idevicebackup2 -u "$UDID" backup "$ziel" 2>&1 | tee "$log"; then
+    echo "Backup fertig. Belegt in $ziel: $(du -sh "$ziel/$UDID" 2>/dev/null | cut -f1)"
+  else
+    echo "Backup fehlgeschlagen. Protokoll: $log" >&2
+    return 1
+  fi
+}
+
+cmd_backup() {
+  verbinden
+  braucht idevicebackup2
+  zielbasen_laden
+  local base verschl fehl=0
+
+  verschl=$(info_wert -q com.apple.mobile.backup -k WillEncrypt)
+  if [[ "$verschl" != "true" ]]; then
+    echo "Hinweis: Das Backup ist NICHT verschlüsselt (ohne Passwörter/Health-Daten)."
+    echo "         Einschalten mit:  $0 verschluesseln"
+    echo
+  fi
+
+  for base in "${ZIELBASEN[@]}"; do
+    backup_nach "$base/Backup" || fehl=$((fehl + 1))
+    echo
+  done
+  return $(( fehl > 0 ))
+}
+
+# --- fotos --------------------------------------------------------------------
+# Aufnahme-Monat ("JJJJ/JJJJ-MM") für viele Dateien auf einmal aus EXIF/QuickTime lesen.
+# Füllt das globale Array AUFN[pfad]. Dateien ohne Datum fehlen darin.
+declare -A AUFN=()
+EXIF_GEWARNT=0
+aufnahme_lesen() {
+  (( $# )) || return 0
+  if ! command -v exiftool >/dev/null; then
+    if (( ! EXIF_GEWARNT )); then
+      echo "Hinweis: exiftool fehlt – sortiere nach Dateidatum statt Aufnahmedatum." >&2
+      echo "         Installieren: sudo apt install libimage-exiftool-perl" >&2
+      EXIF_GEWARNT=1
+    fi
+    return 0
+  fi
+  local liste pfad a b c m
+  liste=$(mktemp)
+  printf '%s\n' "$@" > "$liste"
+  while IFS=$'\t' read -r pfad a b c; do
+    for m in "$a" "$b" "$c"; do
+      if [[ "$m" =~ ^(19|20)[0-9]{2}/(19|20)[0-9]{2}-(0[1-9]|1[0-2])$ ]]; then
+        AUFN["$pfad"]="$m"; break
+      fi
+    done
+  done < <(exiftool -q -q -m -api QuickTimeUTC -d '%Y/%Y-%m' -T \
+             -FilePath -DateTimeOriginal -CreationDate -CreateDate -@ "$liste" 2>/dev/null)
+  rm -f "$liste"
+}
+
+aushaengen() {
+  if mountpoint -q "$MNT" 2>/dev/null; then
+    fusermount3 -u "$MNT" 2>/dev/null || fusermount -u "$MNT" 2>/dev/null || true
+  fi
+  rmdir "$MNT" 2>/dev/null || true
+}
+
+fotos_nach() {
+  local ziel="$1" bekannt log datei rel groesse mtime monat zdir zname zpfad schluessel i
+  local alt=0 kopiert=0 fehl=0
+  bekannt="$STATEDIR/fotos-bekannt-$UDID-$(printf '%s' "$ziel" | md5sum | cut -c1-8).txt"
+  touch "$bekannt"
+  log="$STATEDIR/fotos-$(date +%F_%H%M%S).txt"
+
+  hinweis "Suche neue Fotos und Videos → $ziel"
+
+  # Bekannte Einträge in ein assoziatives Array laden (schnell)
+  declare -A schon
+  while IFS= read -r schluessel; do schon["$schluessel"]=1; done < "$bekannt"
+
+  # 1. Durchgang: neue Dateien sammeln
+  local -a n_datei=() n_groesse=() n_mtime=()
+  while IFS= read -r -d '' datei; do
+    rel="${datei#"$MNT"/DCIM/}"
+    if (( ! FOTO_AAE )) && [[ "${rel,,}" == *.aae ]]; then continue; fi
+    read -r groesse mtime < <(stat -c '%s %Y' "$datei")
+    if [[ -n "${schon["$rel|$groesse"]:-}" ]]; then alt=$((alt + 1)); continue; fi
+    n_datei+=("$datei"); n_groesse+=("$groesse"); n_mtime+=("$mtime")
+  done < <(find "$MNT/DCIM" -type f ! -name '.*' -print0)
+
+  # Aufnahmedatum der neuen Dateien in einem Rutsch lesen (nur noch nicht bekannte)
+  if (( ${#n_datei[@]} )); then
+    local -a fehlt_datum=()
+    for datei in "${n_datei[@]}"; do [[ -n "${AUFN[$datei]:-}" ]] || fehlt_datum+=("$datei"); done
+    if (( ${#fehlt_datum[@]} )); then
+      hinweis "Lese Aufnahmedatum von ${#fehlt_datum[@]} Datei(en) …"
+      aufnahme_lesen "${fehlt_datum[@]}"
+    fi
+  fi
+
+  # 2. Durchgang: kopieren
+  for i in "${!n_datei[@]}"; do
+    datei="${n_datei[$i]}"; groesse="${n_groesse[$i]}"; mtime="${n_mtime[$i]}"
+    rel="${datei#"$MNT"/DCIM/}"
+    schluessel="$rel|$groesse"
+
+    monat="${AUFN[$datei]:-$(date -d "@$mtime" +%Y/%Y-%m)}"
+    zdir="$ziel/$monat"
+    zname="${rel##*/}"
+    zpfad="$zdir/$zname"
+
+    # Gleicher Name schon da? Gleiche Größe = gleiche Datei, sonst umbenennen
+    if [[ -e "$zpfad" ]]; then
+      if [[ $(stat -c %s "$zpfad") == "$groesse" ]]; then
+        printf '%s\n' "$schluessel" >> "$bekannt"; alt=$((alt + 1)); continue
+      fi
+      zpfad="$zdir/${zname%.*}_$(date -d "@$mtime" +%H%M%S).${zname##*.}"
+    fi
+
+    if (( DRYRUN )); then
+      echo "  + $monat/${zpfad##*/}"; continue
+    fi
+
+    mkdir -p "$zdir"
+    if cp --preserve=timestamps "$datei" "$zpfad.part" && mv "$zpfad.part" "$zpfad"; then
+      kopiert=$((kopiert + 1))
+      printf '%s\n' "$schluessel" >> "$bekannt"
+      printf '%s\n' "${zpfad#"$ziel"/}" >> "$log"
+      printf '\r  %d kopiert …' "$kopiert"
+    else
+      rm -f "$zpfad.part"; fehl=$((fehl + 1))
+    fi
+  done
+
+  echo
+  if (( DRYRUN )); then
+    echo "(Probelauf) ${#n_datei[@]} neue Datei(en) würden kopiert, $alt schon vorhanden."
+  else
+    echo "Fertig. $kopiert neu kopiert, $alt schon vorhanden, $fehl Fehler."
+    (( kopiert )) && echo "Liste: $log"
+    echo "Ziel: $ziel"
+  fi
+  return $(( fehl > 0 ))
+}
+
+cmd_fotos() {
+  verbinden
+  braucht ifuse
+  zielbasen_laden
+  local base fehl=0
+  mkdir -p "$STATEDIR" "$MNT"
+  trap aushaengen EXIT
+  mountpoint -q "$MNT" || ifuse -u "$UDID" "$MNT" || fehler "iPhone konnte nicht eingehängt werden."
+  [[ -d "$MNT/DCIM" ]] || fehler "Kein DCIM-Ordner – iPhone entsperrt?"
+
+  for base in "${ZIELBASEN[@]}"; do
+    fotos_nach "$base/Fotos/$(geraeteordner)" || fehl=$((fehl + 1))
+    echo
+  done
+  return $(( fehl > 0 ))
+}
+
+# --- fotos-sortieren ----------------------------------------------------------
+# Sortiert schon kopierte Fotos nach Aufnahmedatum um. Braucht kein iPhone.
+sortieren_in() {
+  local dir="$1" datei rel ist soll stamm zpfad zname basis endung nr
+  local verschoben=0 gleich=0 ohne=0 doppelt=0
+  local -a alle=()
+  local -A stamm_monat=()
+
+  hinweis "Prüfe $dir"
+  while IFS= read -r -d '' datei; do alle+=("$datei"); done \
+    < <(find "$dir" -type f ! -name '.*' ! -name '*.part' -print0)
+  (( ${#alle[@]} )) || { echo "  (leer)"; return 0; }
+
+  hinweis "Lese Aufnahmedatum von ${#alle[@]} Datei(en) …"
+  aufnahme_lesen "${alle[@]}"
+
+  # Dateien ohne Datum (z. B. .AAE) wandern mit ihrem Partner (IMG_1234.*)
+  for datei in "${alle[@]}"; do
+    soll="${AUFN[$datei]:-}"
+    [[ -n "$soll" ]] || continue
+    stamm="${datei%.*}"; stamm_monat["${stamm##*/}"]="$soll"
+  done
+
+  for datei in "${alle[@]}"; do
+    rel="${datei#"$dir"/}"
+    ist="${rel%/*}"; [[ "$rel" == */* ]] || ist=""
+    soll="${AUFN[$datei]:-}"
+    if [[ -z "$soll" ]]; then
+      stamm="${datei%.*}"; soll="${stamm_monat["${stamm##*/}"]:-}"
+    fi
+    if [[ -z "$soll" ]]; then ohne=$((ohne + 1)); continue; fi
+    if [[ "$ist" == "$soll" ]]; then gleich=$((gleich + 1)); continue; fi
+
+    zname="${datei##*/}"
+    zpfad="$dir/$soll/$zname"
+    if [[ -e "$zpfad" ]]; then
+      if cmp -s "$datei" "$zpfad"; then           # exakt dieselbe Datei liegt schon dort
+        (( DRYRUN )) || rm -f "$datei"
+        doppelt=$((doppelt + 1)); continue
+      fi
+      basis="${zname%.*}"; endung="${zname##*.}"; nr=2
+      while [[ -e "$dir/$soll/${basis}_$nr.$endung" ]]; do nr=$((nr + 1)); done
+      zpfad="$dir/$soll/${basis}_$nr.$endung"
+    fi
+
+    if (( DRYRUN )); then
+      echo "  ${ist:-.}/$zname → $soll/${zpfad##*/}"
+    else
+      mkdir -p "$dir/$soll"
+      mv -n "$datei" "$zpfad"
+    fi
+    verschoben=$((verschoben + 1))
+  done
+
+  (( DRYRUN )) || find "$dir" -mindepth 1 -type d -empty -delete
+  if (( DRYRUN )); then
+    echo "(Probelauf) $verschoben würden verschoben, $gleich liegen richtig, $ohne ohne Datum, $doppelt doppelt."
+  else
+    echo "Fertig. $verschoben verschoben, $gleich lagen schon richtig, $ohne ohne Datum (bleiben), $doppelt doppelte entfernt."
+  fi
+}
+
+cmd_fotos_sortieren() {
+  zielbasen_laden
+  command -v exiftool >/dev/null || fehler "exiftool fehlt. Installieren mit:
+  sudo apt install libimage-exiftool-perl"
+  local base geraet gefunden=0
+  for base in "${ZIELBASEN[@]}"; do
+    [[ -d "$base/Fotos" ]] || continue
+    for geraet in "$base"/Fotos/*/; do
+      [[ -d "$geraet" ]] || continue
+      gefunden=1
+      sortieren_in "${geraet%/}"
+      echo
+    done
+  done
+  (( gefunden )) || echo "Keine Foto-Ordner gefunden."
+}
+
+# --- alles --------------------------------------------------------------------
+cmd_alles() {
+  verbinden
+  echo "=== 1/3 Backup ==="; cmd_backup
+  echo; echo "=== 2/3 Fotos ==="; cmd_fotos
+  echo; echo "=== 3/3 App-Liste ==="; cmd_apps_liste
+  echo; echo "Alles erledigt."
+}
+
+# --- ziel ---------------------------------------------------------------------
+cmd_ziel() {
+  local w neu
+  echo "Wohin sollen Fotos, Backups und App-Listen?"
+  echo "  1) nur aufs NAS ($NAS_ZIEL)"
+  echo "  2) nur lokal auf diesem Rechner ($LOKAL_ZIEL)"
+  echo "  3) beides (Backups werden zweimal erstellt)"
+  read -rp "Auswahl [1-3]: " w || w=""
+  case "$w" in
+    1) neu="nas" ;;
+    2) neu="lokal" ;;
+    3) neu="nas lokal" ;;
+    *) echo "Nichts geändert."; return 0 ;;
+  esac
+  konfig_anlegen
+  if grep -q '^ZIELE=' "$KONF"; then
+    sed -i "s|^ZIELE=.*|ZIELE=\"$neu\"|" "$KONF"
+  else
+    echo "ZIELE=\"$neu\"" >> "$KONF"
+  fi
+  ZIELE="$neu"
+  echo "Gespeichert: ZIELE=\"$neu\" (in $KONF)"
+}
+
+# --- konfig -------------------------------------------------------------------
+cmd_konfig() { konfig_anlegen; "${EDITOR:-nano}" "$KONF"; }
+
+# --- Menü ---------------------------------------------------------------------
+cmd_menue() {
+  local wahl
+  PS3=$'\nAuswahl: '
+  echo "iPhone-Werkzeug"
+  echo
+  select wahl in "Info" "Backup" "Fotos" "Alles (Backup + Fotos + App-Liste)" \
+                 "Apps ausmisten" "App-Liste sichern" "Backup-Verschlüsselung" \
+                 "Speicherort wählen" "Fotos neu einsortieren" "Konfiguration" "Beenden"; do
+    case "$REPLY" in
+      1) cmd_info ;;           2) cmd_backup ;;      3) cmd_fotos ;;
+      4) cmd_alles ;;          5) cmd_apps ;;        6) cmd_apps_liste ;;
+      7) cmd_verschluesseln ;; 8) cmd_ziel ;;        9) cmd_fotos_sortieren ;;
+      10) cmd_konfig ;;        11) return ;;
+      *) echo "Bitte 1–11 wählen." ;;
+    esac
+    break
+  done
+}
+
+# --- Start --------------------------------------------------------------------
+BEFEHL=""
+for arg in "$@"; do
+  case "$arg" in
+    -n|--dry-run) DRYRUN=1 ;;
+    -h|--help)    hilfe; exit 0 ;;
+    -*)           fehler "Unbekannte Option: $arg (siehe --help)" ;;
+    *)            [[ -z "$BEFEHL" ]] && BEFEHL="$arg" || fehler "Nur ein Befehl auf einmal." ;;
+  esac
+done
+
+konfig_laden
+[[ "$BEFEHL" == "konfig" ]] || sperren
+
+case "$BEFEHL" in
+  "")              cmd_menue ;;
+  info)            cmd_info ;;
+  apps)            cmd_apps ;;
+  apps-liste)      cmd_apps_liste ;;
+  backup)          cmd_backup ;;
+  verschluesseln)  cmd_verschluesseln ;;
+  fotos)           cmd_fotos ;;
+  fotos-sortieren) cmd_fotos_sortieren ;;
+  alles)           cmd_alles ;;
+  ziel)            cmd_ziel ;;
+  konfig)          cmd_konfig ;;
+  *)               fehler "Unbekannter Befehl: $BEFEHL (siehe --help)" ;;
+esac
