@@ -6,14 +6,13 @@ Ohne Befehl startet ein Menü.
 ## Installieren
 
 Am einfachsten über [deb-setup](https://github.com/Montyb-bashrc/deb-setup): `sudo bash deb-post.sh iphone`
-(unter Fedora: `fedora-post iphone`) – der Teil installiert die Werkzeuge, kopiert `iphone` nach `/usr/local/bin`
-und legt die Konfiguration an. Updates holt `debup -a` bzw. `fedup -a` (Repo aktualisieren, neue Fassung installieren).
+– der Teil installiert die Werkzeuge, kopiert `iphone` nach `/usr/local/bin` und legt die Konfiguration an.
+Updates holt `debup` (Repo aktualisieren, neue Fassung installieren).
 
 Von Hand:
 
 ```bash
-sudo apt install usbmuxd libimobiledevice-utils ideviceinstaller ifuse rsync fzf libimage-exiftool-perl   # Debian
-sudo dnf install usbmuxd libimobiledevice-utils ideviceinstaller ifuse rsync fzf perl-Image-ExifTool      # Fedora
+sudo apt install usbmuxd libimobiledevice-utils ideviceinstaller ifuse rsync fzf libimage-exiftool-perl
 sudo install -m 755 iphone /usr/local/bin/iphone
 iphone konfig
 ```

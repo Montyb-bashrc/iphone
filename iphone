@@ -19,9 +19,8 @@
 #   -n, --dry-run     nur anzeigen, was passieren würde (apps, fotos, fotos-sortieren)
 #   -h, --help        diese Hilfe
 #
-# Voraussetzungen:
-#   Debian: sudo apt install libimobiledevice-utils ideviceinstaller usbmuxd ifuse rsync fzf libimage-exiftool-perl
-#   Fedora: sudo dnf install libimobiledevice-utils ideviceinstaller usbmuxd ifuse rsync fzf perl-Image-ExifTool
+# Voraussetzungen (Debian):
+#   sudo apt install libimobiledevice-utils ideviceinstaller usbmuxd ifuse rsync fzf libimage-exiftool-perl
 #   (exiftool liest das Aufnahmedatum; ohne wird nach Dateidatum sortiert)
 #
 # Ziele (Einstellung ZIELE, Befehl „iphone ziel“):
@@ -107,22 +106,13 @@ konfig_laden() {
   source "$KONF"
 }
 
-# Installationsbefehle für die Hinweise – Fedora (dnf) oder Debian (apt), die Paketnamen sind fast gleich
-if command -v dnf >/dev/null; then
-  INSTALL_ALLES="sudo dnf install libimobiledevice-utils ideviceinstaller usbmuxd ifuse rsync fzf perl-Image-ExifTool"
-  INSTALL_EXIFTOOL="sudo dnf install perl-Image-ExifTool"
-else
-  INSTALL_ALLES="sudo apt install libimobiledevice-utils ideviceinstaller usbmuxd ifuse rsync fzf libimage-exiftool-perl"
-  INSTALL_EXIFTOOL="sudo apt install libimage-exiftool-perl"
-fi
-
 braucht() {
   local fehlt=()
   for cmd in "$@"; do command -v "$cmd" >/dev/null || fehlt+=("$cmd"); done
   (( ${#fehlt[@]} == 0 )) && return
   fehler "Es fehlt: ${fehlt[*]}
   Installieren mit:
-  $INSTALL_ALLES"
+  sudo apt install libimobiledevice-utils ideviceinstaller usbmuxd ifuse rsync fzf libimage-exiftool-perl"
 }
 
 # Genau ein iPhone, gekoppelt und vertraut
@@ -438,7 +428,7 @@ aufnahme_lesen() {
   if ! command -v exiftool >/dev/null; then
     if (( ! EXIF_GEWARNT )); then
       echo "Hinweis: exiftool fehlt – sortiere nach Dateidatum statt Aufnahmedatum." >&2
-      echo "         Installieren: $INSTALL_EXIFTOOL" >&2
+      echo "         Installieren: sudo apt install libimage-exiftool-perl" >&2
       EXIF_GEWARNT=1
     fi
     return 0
@@ -624,7 +614,7 @@ sortieren_in() {
 cmd_fotos_sortieren() {
   zielbasen_laden
   command -v exiftool >/dev/null || fehler "exiftool fehlt. Installieren mit:
-  $INSTALL_EXIFTOOL"
+  sudo apt install libimage-exiftool-perl"
   local base geraet gefunden=0
   for base in "${ZIELBASEN[@]}"; do
     [[ -d "$base/Fotos" ]] || continue
